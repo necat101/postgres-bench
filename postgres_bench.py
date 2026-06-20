@@ -20,6 +20,8 @@ import threading
 import statistics
 import argparse
 import sys
+import math
+import random
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional
 from datetime import datetime
@@ -98,12 +100,14 @@ class BenchmarkResults:
         return [t.latency for t in self.transactions if t.success]
     
     def get_percentile(self, percentile: float) -> float:
-        """Get latency percentile (0-100)"""
+        """Get latency percentile (0-100) using nearest-rank method"""
         lats = sorted(self.latencies)
         if not lats:
             return 0
-        idx = int(len(lats) * percentile / 100)
-        idx = min(idx, len(lats) - 1)
+        # Nearest-rank method: ceil(p/100 * n) - 1 (0-indexed)
+        # This matches common statistical definitions
+        idx = math.ceil(percentile / 100 * len(lats)) - 1
+        idx = max(0, min(idx, len(lats) - 1))
         return lats[idx]
     
     def to_dict(self) -> Dict:
@@ -138,7 +142,7 @@ class BenchmarkResults:
 class PostgresBenchmark:
     """PostgreSQL benchmark runner"""
     
-    def __init__(self, config: BenchmarkConfig):
+    def __init__(self, config: BenchmarkConfig, quiet: bool = False):
         self.config = config
         self.results = BenchmarkResults(
             config=config,
@@ -146,6 +150,12 @@ class PostgresBenchmark:
             end_time=0
         )
         self._stop_event = threading.Event()
+        self.quiet = quiet
+    
+    def _log(self, message: str):
+        """Log message unless in quiet mode"""
+        if not self.quiet:
+            print(message)
     
     def get_connection(self):
         """Create database connection"""
@@ -160,7 +170,7 @@ class PostgresBenchmark:
     
     def setup_database(self):
         """Initialize benchmark tables (TPC-B like schema)"""
-        print("Setting up benchmark database...")
+        self._log("Setting up benchmark database...")
         conn = self.get_connection()
         conn.autocommit = True
         cur = conn.cursor()
@@ -212,7 +222,7 @@ class PostgresBenchmark:
             
             # Populate with test data
             scale = self.config.scale_factor
-            print(f"  Populating tables with scale factor {scale}...")
+            self._log(f"  Populating tables with scale factor {scale}...")
             
             # Branches: scale factor
             cur.execute(
@@ -223,16 +233,16 @@ class PostgresBenchmark:
             # Tellers: scale * 10
             cur.execute("""
                 INSERT INTO pgbench_tellers (bid, tbalance) 
-                SELECT (random() * %s + 1)::int, 0 
+                SELECT floor(random() * %s)::int + 1, 0 
                 FROM generate_series(1, %s * 10)
             """, (scale, scale))
             
             # Accounts: scale * 100000
             accounts = scale * 100000
-            print(f"  Creating {accounts:,} accounts...")
+            self._log(f"  Creating {accounts:,} accounts...")
             cur.execute("""
                 INSERT INTO pgbench_accounts (bid, abalance)
-                SELECT (random() * %s + 1)::int, 0
+                SELECT floor(random() * %s)::int + 1, 0
                 FROM generate_series(1, %s)
             """, (scale, accounts))
             
@@ -240,7 +250,7 @@ class PostgresBenchmark:
             cur.execute("CREATE INDEX idx_accounts_bid ON pgbench_accounts(bid)")
             
             conn.commit()
-            print("✓ Database setup complete")
+            self._log("✓ Database setup complete")
             
         except Exception as e:
             print(f"✗ Setup failed: {e}")
@@ -250,24 +260,24 @@ class PostgresBenchmark:
             cur.close()
             conn.close()
     
-    def run_tpc_b_transaction(self, conn) -> TransactionResult:
+    def run_tpc_b_transaction(self, conn, rng: random.Random) -> TransactionResult:
         """Run a single TPC-B-like transaction"""
-        start = time.time()
+        start = time.perf_counter()
         cur = conn.cursor()
         
         try:
-            # TPC-B transaction:
-            # 1. Update account balance
-            # 2. Update teller balance  
-            # 3. Update branch balance
-            # 4. Insert history record
+            # TPC-B transaction with proper random IDs (not time-based)
+            # Use per-worker RNG to avoid contention and hot spots
+            max_accounts = self.config.scale_factor * 100000
+            max_tellers = self.config.scale_factor * 10
+            max_branches = self.config.scale_factor
             
-            aid = int(time.time() * 1000000) % (self.config.scale_factor * 100000) + 1
-            tid = int(time.time() * 1000) % (self.config.scale_factor * 10) + 1
-            bid = int(time.time() * 100) % self.config.scale_factor + 1
-            delta = 10
+            aid = rng.randint(1, max_accounts)
+            tid = rng.randint(1, max_tellers)
+            bid = rng.randint(1, max_branches)
+            delta = rng.randint(-5000, 5000)
             
-            # Use prepared statements for better performance
+            # Use parameterized queries for safe value binding
             cur.execute(
                 "UPDATE pgbench_accounts SET abalance = abalance + %s WHERE aid = %s",
                 (delta, aid)
@@ -294,55 +304,52 @@ class PostgresBenchmark:
             )
             
             conn.commit()
-            end = time.time()
+            end = time.perf_counter()
             
             return TransactionResult(start, end, True)
             
         except Exception as e:
             conn.rollback()
-            end = time.time()
+            end = time.perf_counter()
             return TransactionResult(start, end, False, str(e))
         finally:
             cur.close()
     
     def worker_thread(self, worker_id: int, results: List[TransactionResult]):
         """Worker thread that runs transactions"""
+        # Create per-worker RNG with unique seed to avoid correlation
+        rng = random.Random(worker_id + int(time.time() * 1000000) % 1000000)
+        
         try:
             conn = self.get_connection()
             
             while not self._stop_event.is_set():
-                result = self.run_tpc_b_transaction(conn)
+                result = self.run_tpc_b_transaction(conn, rng)
                 results.append(result)
                 
         except Exception as e:
-            print(f"Worker {worker_id} error: {e}")
+            print(f"Worker {worker_id} error: {e}", file=sys.stderr)
         finally:
             try:
                 conn.close()
             except:
                 pass
     
-    def run_benchmark(self) -> BenchmarkResults:
+    def run_benchmark(self, setup: bool = True) -> BenchmarkResults:
         """Run the benchmark"""
-        print("\n" + "=" * 70)
-        print("PostgreSQL Benchmark")
-        print("=" * 70)
-        print(f"Host: {self.config.host}:{self.config.port}")
-        print(f"Database: {self.config.database}")
-        print(f"Clients: {self.config.clients}, Threads: {self.config.threads}")
-        print(f"Duration: {self.config.duration}s, Scale: {self.config.scale_factor}")
-        print("=" * 70 + "\n")
-        
-        # Setup database
-        try:
-            self.setup_database()
-        except Exception as e:
-            print(f"Failed to setup database: {e}")
-            return self.results
+        if not setup:
+            print("Skipping database setup (--no-setup)...")
+        else:
+            # Setup database
+            try:
+                self.setup_database()
+            except Exception as e:
+                print(f"Failed to setup database: {e}", file=sys.stderr)
+                return self.results
         
         # Run benchmark
         print("Running benchmark...")
-        self.results.start_time = time.time()
+        self.results.start_time = time.perf_counter()
         self._stop_event.clear()
         
         # Start worker threads
@@ -366,7 +373,7 @@ class PostgresBenchmark:
         for thread in threads:
             thread.join()
         
-        self.results.end_time = time.time()
+        self.results.end_time = time.perf_counter()
         
         # Collect all results
         for tr in thread_results:
@@ -474,6 +481,18 @@ Examples:
     
     args = parser.parse_args()
     
+    # Validate arguments
+    if args.clients < 1:
+        parser.error("--clients must be at least 1")
+    if args.threads < 1:
+        parser.error("--threads must be at least 1")
+    if args.duration < 1:
+        parser.error("--time must be at least 1 second")
+    if args.scale_factor < 1:
+        parser.error("--scale must be at least 1")
+    if args.port < 1 or args.port > 65535:
+        parser.error("--port must be between 1 and 65535")
+    
     # Create config
     config = BenchmarkConfig(
         host=args.host,
@@ -489,19 +508,26 @@ Examples:
     
     # Run benchmark
     try:
-        benchmark = PostgresBenchmark(config)
+        benchmark = PostgresBenchmark(config, quiet=args.json)
         
-        if args.no_setup:
-            # Skip setup, just run
-            print("Skipping database setup...")
-            benchmark.results.start_time = time.time()
-            # ... run without setup ...
+        # Print header unless JSON output
+        if not args.json:
+            print("\n" + "=" * 70)
+            print("PostgreSQL Benchmark")
+            print("=" * 70)
+            print(f"Host: {config.host}:{config.port}")
+            print(f"Database: {config.database}")
+            print(f"Clients: {config.clients}, Threads: {config.threads}")
+            print(f"Duration: {config.duration}s, Scale: {config.scale_factor}")
+            print("=" * 70 + "\n")
+        
+        results = benchmark.run_benchmark(setup=not args.no_setup)
+        
+        if args.json:
+            # Pure JSON output for scripting
+            print(json.dumps(results.to_dict(), indent=2))
         else:
-            results = benchmark.run_benchmark()
             benchmark.print_results(results)
-            
-            if args.json:
-                print("\n" + json.dumps(results.to_dict(), indent=2))
         
         return 0
         
